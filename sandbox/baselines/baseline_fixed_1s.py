@@ -1,0 +1,254 @@
+"""
+Baseline 1: Fixed-interval sampling every 1 second.
+Shared pipeline: YOLOv8-face + FaceNet + cosine match + k-hit attendance.
+"""
+
+import cv2
+import os
+import pickle
+import csv
+import time
+from datetime import datetime
+
+import numpy as np
+import torch
+from torchvision import transforms
+from PIL import Image
+from ultralytics import YOLO
+from facenet_pytorch import InceptionResnetV1
+
+# --------------- config ---------------
+MODE = "fixed_1s"
+INTERVAL_S = 1.0
+K_HITS = 3
+MATCH_THRESHOLD = 0.65
+INFER_W, INFER_H = 960, 540
+YOLO_CONF = 0.5
+# --------------------------------------
+
+
+def resolve_paths():
+    """Locate model/gallery/video whether script is run from anywhere under the project."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+
+    project_root = script_dir
+    found = False
+    for _ in range(8):
+        if os.path.isfile(os.path.join(project_root, "models", "yolov8n-face.pt")):
+            found = True
+            break
+        parent = os.path.dirname(project_root)
+        if parent == project_root:
+            break
+        project_root = parent
+    if not found:
+        # sandbox/baselines -> sandbox -> project
+        project_root = os.path.dirname(os.path.dirname(script_dir))
+
+    model_path = os.path.join(project_root, "models", "yolov8n-face.pt")
+    db_path = os.path.join(project_root, "trained_faces_facenet.pkl")
+    video_path = os.path.join(script_dir, "video.mov")
+
+    if not os.path.isfile(model_path):
+        for alt in (
+            os.path.join(script_dir, "yolov8n-face.pt"),
+            os.path.join(os.path.dirname(script_dir), "models", "yolov8n-face.pt"),
+        ):
+            if os.path.isfile(alt):
+                model_path = alt
+                break
+
+    if not os.path.isfile(video_path):
+        for name in ("video.mov", "video.mp4"):
+            for base in (script_dir, os.path.dirname(script_dir), project_root):
+                p = os.path.join(base, name)
+                if os.path.isfile(p):
+                    video_path = p
+                    break
+            else:
+                continue
+            break
+
+    if not os.path.isfile(db_path):
+        for alt in (
+            os.path.join(script_dir, "trained_faces_facenet.pkl"),
+            os.path.join(os.path.dirname(script_dir), "trained_faces_facenet.pkl"),
+        ):
+            if os.path.isfile(alt):
+                db_path = alt
+                break
+
+    log_path = os.path.join(script_dir, f"log_{MODE}.csv")
+    return script_dir, project_root, model_path, video_path, db_path, log_path
+
+
+def load_gallery(db_path, device):
+    database = {}
+    if os.path.exists(db_path):
+        with open(db_path, "rb") as f:
+            database = pickle.load(f)
+    else:
+        print(f"[WARNING] Gallery not found: {db_path}")
+
+    names, embeds = [], []
+    for name, encs in database.items():
+        for e in encs:
+            names.append(name)
+            embeds.append(np.asarray(e, dtype=np.float32))
+
+    if not embeds:
+        return names, None
+
+    emb = np.stack(embeds, axis=0)
+    emb = emb / np.linalg.norm(emb, axis=1, keepdims=True)
+    return names, emb
+
+
+def main():
+    device = torch.device("cpu")
+    script_dir, project_root, model_path, video_path, db_path, log_path = resolve_paths()
+
+    print(f"project_root: {project_root}")
+    print(f"model:        {model_path}")
+    print(f"video:        {video_path}")
+    print(f"gallery:      {db_path}")
+    print(f"MODE={MODE} interval={INTERVAL_S}s k={K_HITS}")
+
+    model = YOLO(model_path)
+    facenet = InceptionResnetV1(pretrained="vggface2").eval().to(device)
+    transform = transforms.Compose(
+        [
+            transforms.Resize((160, 160)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+        ]
+    )
+
+    known_names, known_emb = load_gallery(db_path, device)
+    print(f"Gallery identities: {len(set(known_names))}, embeddings: {len(known_names)}")
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise SystemExit(f"Cannot open video: {video_path}")
+
+    hit_counts = {}
+    present = set()
+    frames_read = 0
+    frames_processed = 0
+    next_t = 0.0
+    t0 = time.time()
+
+    with open(log_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            ["wall_time", "video_time", "mode", "event", "name", "similarity", "frames_processed"]
+        )
+
+        print("Running... press q to quit")
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames_read += 1
+            video_time = frames_read / max(cap.get(cv2.CAP_PROP_FPS), 1e-6)
+            now = time.time() - t0
+
+            frame_r = cv2.resize(frame, (INFER_W, INFER_H))
+            h, w = frame_r.shape[:2]
+            rgb = cv2.cvtColor(frame_r, cv2.COLOR_BGR2RGB)
+
+            ran_inference = False
+            if now >= next_t:
+                ran_inference = True
+                frames_processed += 1
+                next_t = now + INTERVAL_S
+
+                results = model.predict(source=frame_r, conf=YOLO_CONF, verbose=False)
+                for result in results:
+                    if result.boxes is None:
+                        continue
+                    for box in result.boxes:
+                        x1, y1, x2, y2 = map(int, box.xyxy[0])
+                        x1, y1 = max(0, x1), max(0, y1)
+                        x2, y2 = min(w - 1, x2), min(h - 1, y2)
+                        if x2 <= x1 or y2 <= y1:
+                            continue
+
+                        name = "Unknown"
+                        sim = 0.0
+                        face_roi = rgb[y1:y2, x1:x2]
+                        if face_roi.size > 0 and known_emb is not None:
+                            try:
+                                face_pil = Image.fromarray(face_roi)
+                                tensor = transform(face_pil).unsqueeze(0).to(device)
+                                with torch.no_grad():
+                                    emb = facenet(tensor).cpu().numpy()[0]
+                                emb = emb / (np.linalg.norm(emb) + 1e-8)
+                                sims = known_emb @ emb
+                                idx = int(np.argmax(sims))
+                                sim = float(sims[idx])
+                                if sim >= MATCH_THRESHOLD:
+                                    name = known_names[idx]
+                                    hit_counts[name] = hit_counts.get(name, 0) + 1
+                                    if hit_counts[name] >= K_HITS and name not in present:
+                                        present.add(name)
+                                        writer.writerow(
+                                            [
+                                                datetime.now().isoformat(timespec="seconds"),
+                                                f"{video_time:.2f}",
+                                                MODE,
+                                                "PRESENT",
+                                                name,
+                                                f"{sim:.3f}",
+                                                frames_processed,
+                                            ]
+                                        )
+                                        f.flush()
+                                        print(f"[PRESENT] {name} at t={video_time:.1f}s")
+                            except Exception as ex:
+                                print("embed error:", ex)
+
+                        color = (0, 255, 0) if name != "Unknown" else (0, 0, 255)
+                        cv2.rectangle(frame_r, (x1, y1), (x2, y2), color, 2)
+                        cv2.putText(
+                            frame_r,
+                            f"{name} {sim:.2f}",
+                            (x1, max(15, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            color,
+                            2,
+                        )
+
+            status = f"{MODE} | proc={frames_processed} read={frames_read} | present={len(present)}"
+            cv2.putText(
+                frame_r, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2
+            )
+            if not ran_inference:
+                cv2.putText(
+                    frame_r,
+                    "SKIP (waiting interval)",
+                    (15, 55),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (180, 180, 180),
+                    1,
+                )
+
+            cv2.imshow(f"Baseline {MODE}", frame_r)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+    print("---- SUMMARY ----")
+    print(f"Mode:              {MODE}")
+    print(f"Frames read:       {frames_read}")
+    print(f"Frames processed:  {frames_processed}")
+    print(f"Unique present:    {len(present)} -> {sorted(present)}")
+    print(f"Log:               {log_path}")
+
+
+if __name__ == "__main__":
+    main()
