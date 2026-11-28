@@ -60,3 +60,6 @@ The system implements a two-tier verification threshold:
 ### 3. User Expectations & Drawbacks
 * **Probabilistic Attendance:** Users should expect attendance logged via session duration percentages rather than instantaneous 100% snapshots.
 * **Failure Modes:** Potential drop-offs occur during severe backlighting (silhouette effect), heavy occlusions (masks, hoodies), and extreme downward head angles requiring ongoing fine-tuning.
+
+### Dataset for evaluating model performance on distant faces
+SCface_database; acquired from kaggle

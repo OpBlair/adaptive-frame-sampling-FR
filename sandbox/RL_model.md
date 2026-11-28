@@ -36,3 +36,11 @@ The goal of the RL agent is to learn an optimal policy $\pi^*: \mathcal{S} \to \
     
 where $\gamma \in (0, 1)$ is the discount factor.
     
+
+## What the RL agent can actually decide
+- Next sampling interval.
+- Which YOLO confidence to use.
+- Which video frames to resize.
+- Whether a detected face is a known person.
+
+## Caching YOLO + FaceNet outputs before training.
