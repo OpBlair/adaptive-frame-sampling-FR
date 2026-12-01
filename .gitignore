@@ -10,7 +10,6 @@ dataset/SCface_database.zip
 *.zip
 __pycache__/
 *.pkl
-*.pt
 *.mov
 *.mp4
 cache/
